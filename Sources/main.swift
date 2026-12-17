@@ -12,7 +12,7 @@ final class RequestBox: @unchecked Sendable {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDelegate {
-    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let stateItem = NSMenuItem(title: "Starting…", action: nil, keyEquivalent: "")
     private let toggleItem = NSMenuItem(title: "Pause Listening", action: #selector(toggle), keyEquivalent: "p")
     private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
@@ -26,22 +26,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDele
     private var paused = false
     private var failedClosed = false
     private var pending: DispatchWorkItem?
+    private let launcher = SkydiveLauncher()
+    private let lastItem = NSMenuItem(title: "Last trigger: none yet", action: nil, keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let menu = NSMenu()
         stateItem.isEnabled = false
         menu.addItem(stateItem)
+        lastItem.isEnabled = false
+        menu.addItem(lastItem)
         menu.addItem(.separator())
         toggleItem.target = self
         menu.addItem(toggleItem)
+        let showItem = NSMenuItem(title: "Show Skydive Controls…", action: #selector(showControls), keyEquivalent: "")
+        showItem.target = self
+        menu.addItem(showItem)
         menu.addItem(NSMenuItem(title: "Quit Hey Skydive", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
         statusItem.menu = menu
         recognizer?.delegate = self
         NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.audioConfigChanged() }
         }
-        if !CGPreflightPostEventAccess() { CGRequestPostEventAccess() }  // system prompt only; changes nothing itself
-        setState("Requesting permissions…", symbol: "ear.trianglebadge.exclamationmark")
+        launcher.onResult = { [weak self] msg in self?.lastItem.title = "Last trigger: \(msg)" }
+        if !SkydiveLauncher.permitted {  // shows the system prompt only; the user decides in System Settings
+            _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        }
+        setState("Requesting permissions…", .attention)
         SFSpeechRecognizer.requestAuthorization { [weak self] status in
             DispatchQueue.main.async {
                 guard status == .authorized else { self?.failClosed("Speech Recognition permission denied"); return }
@@ -54,16 +64,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDele
 
     // MARK: UI
 
-    private func setState(_ text: String, symbol: String) {
+    /// Compact state glyph (no ear). The text goes in the menu, tooltip and VoiceOver label.
+    private func setState(_ text: String, _ indicator: Indicator) {
         stateItem.title = text
-        statusItem.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Hey Skydive: \(text)")
-        statusItem.button?.toolTip = "Hey Skydive — \(text)"
+        let label = indicator.accessibilityLabel(text)
+        let image = NSImage(systemSymbolName: indicator.symbol, accessibilityDescription: label)?
+            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
+        image?.isTemplate = true   // follows light/dark menu bar
+        statusItem.button?.image = image
+        statusItem.button?.toolTip = label
+        statusItem.button?.setAccessibilityLabel(label)
     }
 
     private func failClosed(_ reason: String) {
         failedClosed = true
         stopAll()
-        setState("Off: \(reason)", symbol: "ear.trianglebadge.exclamationmark")
+        setState("Off: \(reason)", .off)
         toggleItem.title = "Retry"
     }
 
@@ -76,7 +92,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDele
             paused = true
             stopAll()
             toggleItem.title = "Resume Listening"
-            setState("Paused (microphone off)", symbol: "pause.circle")
+            setState("Paused (microphone off)", .paused)
         }
     }
 
@@ -88,12 +104,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDele
             failClosed("on-device recognition unavailable"); return
         }
         guard r.isAvailable else {
-            setState("Waiting for recognizer…", symbol: "ear.trianglebadge.exclamationmark")
+            setState("Waiting for recognizer…", .attention)
             schedule(after: 5) { $0.start() }
             return
         }
         do { try startEngineIfNeeded() } catch {
-            setState("Microphone unavailable, retrying…", symbol: "ear.trianglebadge.exclamationmark")
+            setState("Microphone unavailable, retrying…", .attention)
             schedule(after: 5) { $0.start() }
             return
         }
@@ -128,10 +144,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDele
                 self?.handle(id: id, text: text, final: final, failed: error != nil)
             }
         }
-        if CGPreflightPostEventAccess() {
-            setState("Listening for “Hey Skydive”", symbol: "ear")
+        if SkydiveLauncher.permitted {
+            setState("Listening for “Hey Skydive”", .listening)
         } else {
-            setState("Listening, but can’t press Control-Space: grant Accessibility", symbol: "hand.raised")
+            setState("Listening, but can’t open Skydive: grant Accessibility", .attention)
         }
         // ponytail: fixed 50 s rotation keeps transcripts short; tune if recognition cuts off mid-phrase.
         schedule(after: 50) { me in if me.taskID == id { me.start() } }
@@ -140,7 +156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDele
     private func handle(id: Int, text: String?, final: Bool, failed: Bool) {
         guard id == taskID, !paused, !failedClosed else { return }  // stale callback
         if let text, detector.process(text, task: id, now: Date()) {
-            triggerSkydive()
+            launcher.trigger()
             schedule(after: 0.3) { $0.start() }  // drop the rest of this utterance
             endTask()
             return
@@ -187,18 +203,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, SFSpeechRecognizerDele
         }
     }
 
-    // MARK: Trigger
+    // MARK: Diagnostics
 
-    /// Sends Skydive's "Open Skydive" shortcut: Control-Space.
-    private func triggerSkydive() {
-        guard CGPreflightPostEventAccess() else { return }
-        let src = CGEventSource(stateID: .hidSystemState)
-        let space: CGKeyCode = 49
-        for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: src, virtualKey: space, keyDown: down)
-            e?.flags = .maskControl
-            e?.post(tap: .cghidEventTap)
-        }
+    /// Lists Skydive's button/toggle labels so TalkButtonLabel can be set. Nothing is saved.
+    @objc private func showControls() {
+        let labels = launcher.controlLabels()
+        let alert = NSAlert()
+        alert.messageText = "Skydive controls visible to Accessibility"
+        alert.informativeText = labels.isEmpty
+            ? "None found. Skydive may not be running, its panel may be closed, or Accessibility isn't granted."
+            : labels.prefix(40).joined(separator: "\n")
+        NSApp.activate()
+        alert.runModal()
     }
 }
 
